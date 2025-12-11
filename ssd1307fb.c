@@ -46,6 +46,10 @@
 static u_int refreshrate = REFRESHRATE;
 module_param(refreshrate, uint, 0);
 
+static int addressing_mode = 2; /* 0=HORIZONTAL, 2=PAGE (default) */
+module_param(addressing_mode, int, 0644);
+MODULE_PARM_DESC(addressing_mode, "Addressing mode: 0=HORIZONTAL, 2=PAGE (default=2)");
+
 struct ssd1307fb_par;
 
 struct ssd1307fb_deviceinfo {
@@ -54,6 +58,7 @@ struct ssd1307fb_deviceinfo {
 	u32 default_dclk_frq;
 	int need_pwm;
 	int need_chargepump;
+	u32 column_offset;  /* Column address offset for SH1106 (2) vs SSD1306 (0) */
 };
 
 struct ssd1307fb_par {
@@ -64,7 +69,7 @@ struct ssd1307fb_par {
 	u32 contrast;
 	u32 dclk_div;
 	u32 dclk_frq;
-	struct ssd1307fb_deviceinfo *device_info;
+	const struct ssd1307fb_deviceinfo *device_info;
 	struct i2c_client *client;
 	u32 height;
 	struct fb_info *info;
@@ -84,7 +89,7 @@ struct ssd1307fb_array {
 	u8	data[0];
 };
 
-static struct fb_fix_screeninfo ssd1307fb_fix = {
+static const struct fb_fix_screeninfo ssd1307fb_fix = {
 	.id		= "Solomon SSD1307",
 	.type		= FB_TYPE_PACKED_PIXELS,
 	.visual		= FB_VISUAL_MONO10,
@@ -94,7 +99,7 @@ static struct fb_fix_screeninfo ssd1307fb_fix = {
 	.accel		= FB_ACCEL_NONE,
 };
 
-static struct fb_var_screeninfo ssd1307fb_var = {
+static const struct fb_var_screeninfo ssd1307fb_var = {
 	.bits_per_pixel	= 1,
 };
 
@@ -132,6 +137,7 @@ static inline int ssd1307fb_write_cmd(struct i2c_client *client, u8 cmd)
 	struct ssd1307fb_array *array;
 	int ret;
 
+	printk("\t ssd1307fb_write_cmd = 0x%02X\n", cmd);
 	array = ssd1307fb_alloc_array(1, SSD1307FB_COMMAND);
 	if (!array)
 		return -ENOMEM;
@@ -148,59 +154,78 @@ static void ssd1307fb_update_display(struct ssd1307fb_par *par)
 {
 	struct ssd1307fb_array *array;
 	u8 *vmem = par->info->screen_base;
-	int i, j, k;
+	int page, i, j, k;
 
-	array = ssd1307fb_alloc_array(par->width * par->height / 8,
-				      SSD1307FB_DATA);
-	if (!array)
-		return;
+	if (addressing_mode == SSD1307FB_SET_ADDRESS_MODE_PAGE) {
+		/* PAGE addressing mode:
+		 * - Framebuffer memory is in page format
+		 * - Byte 0-127: Page 0 (rows 0-7), bit 0=row 0, bit 7=row 7
+		 * - Byte 128-255: Page 1 (rows 8-15)
+		 * - etc.
+		 */
+		for (page = 0; page < (par->height / 8); page++) {
+			/* Set page address (0xB0 + page number) */
+			array = ssd1307fb_alloc_array(1, SSD1307FB_COMMAND);
+			if (!array)
+				return;
+			array->data[0] = SSD1307FB_START_PAGE_ADDRESS + page;
+			ssd1307fb_write_array(par->client, array, 1);
+			kfree(array);
 
-	/*
-	 * The screen is divided in pages, each having a height of 8
-	 * pixels, and the width of the screen. When sending a byte of
-	 * data to the controller, it gives the 8 bits for the current
-	 * column. I.e, the first byte are the 8 bits of the first
-	 * column, then the 8 bits for the second column, etc.
-	 *
-	 *
-	 * Representation of the screen, assuming it is 5 bits
-	 * wide. Each letter-number combination is a bit that controls
-	 * one pixel.
-	 *
-	 * A0 A1 A2 A3 A4
-	 * B0 B1 B2 B3 B4
-	 * C0 C1 C2 C3 C4
-	 * D0 D1 D2 D3 D4
-	 * E0 E1 E2 E3 E4
-	 * F0 F1 F2 F3 F4
-	 * G0 G1 G2 G3 G4
-	 * H0 H1 H2 H3 H4
-	 *
-	 * If you want to update this screen, you need to send 5 bytes:
-	 *  (1) A0 B0 C0 D0 E0 F0 G0 H0
-	 *  (2) A1 B1 C1 D1 E1 F1 G1 H1
-	 *  (3) A2 B2 C2 D2 E2 F2 G2 H2
-	 *  (4) A3 B3 C3 D3 E3 F3 G3 H3
-	 *  (5) A4 B4 C4 D4 E4 F4 G4 H4
-	 */
+			/* Set lower column address (with offset for SH1106) */
+			array = ssd1307fb_alloc_array(1, SSD1307FB_COMMAND);
+			if (!array)
+				return;
+			array->data[0] = par->device_info->column_offset & 0x0F;
+			ssd1307fb_write_array(par->client, array, 1);
+			kfree(array);
 
-	for (i = 0; i < (par->height / 8); i++) {
-		for (j = 0; j < par->width; j++) {
-			u32 array_idx = i * par->width + j;
-			array->data[array_idx] = 0;
-			for (k = 0; k < 8; k++) {
-				u32 page_length = par->width * i;
-				u32 index = page_length + (par->width * k + j) / 8;
-				u8 byte = *(vmem + index);
-				u8 bit = byte & (1 << (j % 8));
-				bit = bit >> (j % 8);
-				array->data[array_idx] |= bit << k;
+			/* Set upper column address (with offset for SH1106) */
+			array = ssd1307fb_alloc_array(1, SSD1307FB_COMMAND);
+			if (!array)
+				return;
+			array->data[0] = 0x10 | ((par->device_info->column_offset >> 4) & 0x0F);
+			ssd1307fb_write_array(par->client, array, 1);
+			kfree(array);
+
+			/* Write page data - directly from framebuffer */
+			array = ssd1307fb_alloc_array(par->width, SSD1307FB_DATA);
+			if (!array)
+				return;
+			
+			memcpy(array->data, vmem + (page * par->width), par->width);
+			ssd1307fb_write_array(par->client, array, par->width);
+			kfree(array);
+		}
+	} else {
+		/* HORIZONTAL addressing mode:
+		 * - Framebuffer is linear (1 bit per pixel, row by row)
+		 * - Need to convert to page format for hardware
+		 */
+		array = ssd1307fb_alloc_array(par->width * par->height / 8,
+					      SSD1307FB_DATA);
+		if (!array)
+			return;
+
+		/* Convert linear framebuffer to page format */
+		for (i = 0; i < (par->height / 8); i++) {
+			for (j = 0; j < par->width; j++) {
+				u32 array_idx = i * par->width + j;
+				array->data[array_idx] = 0;
+				for (k = 0; k < 8; k++) {
+					u32 page_length = par->width * i;
+					u32 index = page_length + (par->width * k + j) / 8;
+					u8 byte = *(vmem + index);
+					u8 bit = byte & (1 << (j % 8));
+					bit = bit >> (j % 8);
+					array->data[array_idx] |= bit << k;
+				}
 			}
 		}
-	}
 
-	ssd1307fb_write_array(par->client, array, par->width * par->height / 8);
-	kfree(array);
+		ssd1307fb_write_array(par->client, array, par->width * par->height / 8);
+		kfree(array);
+	}
 }
 
 
@@ -303,6 +328,14 @@ static int ssd1307fb_init(struct ssd1307fb_par *par)
 			par->pwm->pwm, par->pwm_period);
 	};
 
+	ssd1307fb_write_cmd(par->client, SSD1307FB_DISPLAY_OFF);
+	if (addressing_mode == SSD1307FB_SET_ADDRESS_MODE_PAGE)
+	{
+		/* Set column address with device-specific offset */
+		ssd1307fb_write_cmd(par->client, par->device_info->column_offset & 0x0F);
+		ssd1307fb_write_cmd(par->client, 0x10 | ((par->device_info->column_offset >> 4) & 0x0F));
+		ssd1307fb_write_cmd(par->client, 0x40);	//--set start line address  Set Mapping RAM Display Start Line (0x00~0x3F)
+	}
 	/* Set initial contrast */
 	ret = ssd1307fb_write_cmd(par->client, SSD1307FB_CONTRAST);
 	if (ret < 0)
@@ -324,6 +357,12 @@ static int ssd1307fb_init(struct ssd1307fb_par *par)
 	ret = ssd1307fb_write_cmd(par->client,  com_invdir);
 	if (ret < 0)
 		return ret;
+
+	if (addressing_mode == SSD1307FB_SET_ADDRESS_MODE_PAGE)
+	{
+		//--set normal display
+		ssd1307fb_write_cmd(par->client, 0xa6);
+	}
 
 	/* Set multiplex ratio value */
 	ret = ssd1307fb_write_cmd(par->client, SSD1307FB_SET_MULTIPLEX_RATIO);
@@ -383,52 +422,69 @@ static int ssd1307fb_init(struct ssd1307fb_par *par)
 	if (ret < 0)
 		return ret;
 
-	/* Turn on the DC-DC Charge Pump */
-	ret = ssd1307fb_write_cmd(par->client, SSD1307FB_CHARGE_PUMP);
-	if (ret < 0)
-		return ret;
+	/* Switch to selected addressing mode (not supported by SH1106) */
+	if (par->device_info->column_offset == 0) {
+		/* SSD1306/1307 support address mode command */
+		ret = ssd1307fb_write_cmd(par->client, SSD1307FB_SET_ADDRESS_MODE);
+		if (ret < 0)
+			return ret;
 
-	ret = ssd1307fb_write_cmd(par->client,
-		(par->device_info->need_chargepump & 0x1 << 2) & 0x14);
-	if (ret < 0)
-		return ret;
+		ret = ssd1307fb_write_cmd(par->client, addressing_mode);
+		if (ret < 0)
+			return ret;
+	}
+	/* SH1106 only supports PAGE mode, no 0x20 command */
 
-	/* Switch to horizontal addressing mode */
-	ret = ssd1307fb_write_cmd(par->client, SSD1307FB_SET_ADDRESS_MODE);
-	if (ret < 0)
-		return ret;
+	/* Turn on the DC-DC Charge Pump (not needed for SH1106) */
+	if (par->device_info->need_chargepump) {
+		ret = ssd1307fb_write_cmd(par->client, SSD1307FB_CHARGE_PUMP);
+		if (ret < 0)
+			return ret;
 
-	ret = ssd1307fb_write_cmd(par->client,
-				  SSD1307FB_SET_ADDRESS_MODE_HORIZONTAL);
-	if (ret < 0)
-		return ret;
+		ret = ssd1307fb_write_cmd(par->client, 0x14);  /* Enable charge pump */
+		if (ret < 0)
+			return ret;
+	}
 
-	/* Set column range */
-	ret = ssd1307fb_write_cmd(par->client, SSD1307FB_SET_COL_RANGE);
-	if (ret < 0)
-		return ret;
+	/* Set column and page range (only for HORIZONTAL mode on SSD1306) */
+	if (addressing_mode == SSD1307FB_SET_ADDRESS_MODE_HORIZONTAL && par->device_info->column_offset == 0)
+	{
+		/* SH1106 doesn't support 0x21/0x22 commands, only SSD1306 does */
+		/* Set column range with device-specific offset */
+		ret = ssd1307fb_write_cmd(par->client, SSD1307FB_SET_COL_RANGE);
+		if (ret < 0)
+			return ret;
 
-	ret = ssd1307fb_write_cmd(par->client, 0x0);
-	if (ret < 0)
-		return ret;
+		ret = ssd1307fb_write_cmd(par->client, par->device_info->column_offset);
+		if (ret < 0)
+			return ret;
 
-	ret = ssd1307fb_write_cmd(par->client, par->width - 1);
-	if (ret < 0)
-		return ret;
+		ret = ssd1307fb_write_cmd(par->client, par->device_info->column_offset + par->width - 1);
+		if (ret < 0)
+			return ret;
 
-	/* Set page range */
-	ret = ssd1307fb_write_cmd(par->client, SSD1307FB_SET_PAGE_RANGE);
-	if (ret < 0)
-		return ret;
+		/* Set page range */
+		ret = ssd1307fb_write_cmd(par->client, SSD1307FB_SET_PAGE_RANGE);
+		if (ret < 0)
+			return ret;
 
-	ret = ssd1307fb_write_cmd(par->client, 0x0);
-	if (ret < 0)
-		return ret;
+		ret = ssd1307fb_write_cmd(par->client, par->page_offset);
+		if (ret < 0)
+			return ret;
 
-	ret = ssd1307fb_write_cmd(par->client,
-				  par->page_offset + (par->height / 8) - 1);
-	if (ret < 0)
-		return ret;
+		ret = ssd1307fb_write_cmd(par->client,
+					  par->page_offset + (par->height / 8) - 1);
+		if (ret < 0)
+			return ret;
+	}
+	else
+	{
+		ssd1307fb_write_cmd(par->client, 0xa4);
+		// ssd1307fb_write_cmd(par->client, 0xa6);
+	}
+	
+	/* Clear the screen */
+	ssd1307fb_update_display(par);
 
 	/* Turn on the display */
 	ret = ssd1307fb_write_cmd(par->client, SSD1307FB_DISPLAY_ON);
@@ -479,13 +535,16 @@ static struct ssd1307fb_deviceinfo ssd1307fb_ssd1305_deviceinfo = {
 	.default_vcomh = 0x34,
 	.default_dclk_div = 1,
 	.default_dclk_frq = 7,
+	.column_offset = 0,
 };
 
 static struct ssd1307fb_deviceinfo ssd1307fb_ssd1306_deviceinfo = {
+	// .default_vcomh = 0x40,
 	.default_vcomh = 0x20,
 	.default_dclk_div = 1,
 	.default_dclk_frq = 8,
 	.need_chargepump = 1,
+	.column_offset = 0,
 };
 
 static struct ssd1307fb_deviceinfo ssd1307fb_ssd1307_deviceinfo = {
@@ -493,12 +552,22 @@ static struct ssd1307fb_deviceinfo ssd1307fb_ssd1307_deviceinfo = {
 	.default_dclk_div = 2,
 	.default_dclk_frq = 12,
 	.need_pwm = 1,
+	.column_offset = 0,
 };
 
 static struct ssd1307fb_deviceinfo ssd1307fb_ssd1309_deviceinfo = {
 	.default_vcomh = 0x34,
 	.default_dclk_div = 1,
 	.default_dclk_frq = 10,
+	.column_offset = 0,
+};
+
+static struct ssd1307fb_deviceinfo ssd1307fb_sh1106_deviceinfo = {
+	.default_vcomh = 0x40,
+	.default_dclk_div = 1,
+	.default_dclk_frq = 8,
+	.need_chargepump = 0,  /* SH1106 doesn't use 0x8D charge pump command */
+	.column_offset = 2,  /* SH1106 has 132x64 RAM, display starts at column 2 */
 };
 
 static const struct of_device_id ssd1307fb_of_match[] = {
@@ -517,6 +586,10 @@ static const struct of_device_id ssd1307fb_of_match[] = {
 	{
 		.compatible = "solomon,ssd1309fb-i2c",
 		.data = (void *)&ssd1307fb_ssd1309_deviceinfo,
+	},
+	{
+		.compatible = "sinowealth,sh1106",
+		.data = (void *)&ssd1307fb_sh1106_deviceinfo,
 	},
 	{},
 };
@@ -556,8 +629,9 @@ static int ssd1307fb_probe(struct i2c_client *client,
 	par->reset = of_get_named_gpio(client->dev.of_node,
 					 "reset-gpios", 0);
 	if (!gpio_is_valid(par->reset)) {
-		ret = -EINVAL;
-		goto fb_alloc_error;
+		// ret = -EINVAL;
+		// goto fb_alloc_error;
+		// dev_err(&client->dev, "NO reset-gpios.\n");
 	}
 
 	if (of_property_read_u32(node, "solomon,width", &par->width))
@@ -583,6 +657,7 @@ static int ssd1307fb_probe(struct i2c_client *client,
 	par->com_lrremap = of_property_read_bool(node, "solomon,com-lrremap");
 	par->com_invdir = of_property_read_bool(node, "solomon,com-invdir");
 
+	// par->contrast = 0xCF;
 	par->contrast = 127;
 	par->vcomh = par->device_info->default_vcomh;
 
@@ -634,27 +709,34 @@ static int ssd1307fb_probe(struct i2c_client *client,
 
 	fb_deferred_io_init(info);
 
-	ret = devm_gpio_request_one(&client->dev, par->reset,
-				    GPIOF_OUT_INIT_HIGH,
-				    "oled-reset");
-	if (ret) {
-		dev_err(&client->dev,
-			"failed to request gpio %d: %d\n",
-			par->reset, ret);
-		goto reset_oled_error;
+	if (gpio_is_valid(par->reset)) {
+		ret = devm_gpio_request_one(&client->dev, par->reset,
+					    GPIOF_OUT_INIT_HIGH,
+					    "oled-reset");
+		if (ret) {
+			dev_err(&client->dev,
+				"failed to request gpio %d: %d\n",
+				par->reset, ret);
+			goto reset_oled_error;
+		}
 	}
 
 	i2c_set_clientdata(client, info);
 
 	/* Reset the screen */
-	gpio_set_value(par->reset, 0);
-	udelay(4);
-	gpio_set_value(par->reset, 1);
-	udelay(4);
+	if (gpio_is_valid(par->reset)) {
+		gpio_set_value(par->reset, 0);
+		udelay(4);
+		gpio_set_value(par->reset, 1);
+		udelay(4);
+	}
 
 	ret = ssd1307fb_init(par);
 	if (ret)
 		goto reset_oled_error;
+
+	dev_info(&client->dev, "Using %s addressing mode\n",
+		 addressing_mode == SSD1307FB_SET_ADDRESS_MODE_HORIZONTAL ? "HORIZONTAL" : "PAGE");
 
 	ret = register_framebuffer(info);
 	if (ret) {
@@ -720,6 +802,7 @@ static const struct i2c_device_id ssd1307fb_i2c_id[] = {
 	{ "ssd1306fb", 0 },
 	{ "ssd1307fb", 0 },
 	{ "ssd1309fb", 0 },
+	{ "sh1106", 0 },
 	{ }
 };
 MODULE_DEVICE_TABLE(i2c, ssd1307fb_i2c_id);
